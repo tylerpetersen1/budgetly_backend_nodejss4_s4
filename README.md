@@ -14,6 +14,7 @@ Server side for Budgetly: Firebase Cloud Functions that import bank statements, 
 
 Every function here implements an interface defined in **budgetly_contracts**. Change the contract first, then the code.
 
+
 ## Tech Stack
 
 - **Firebase Cloud Functions** (Node.js)
