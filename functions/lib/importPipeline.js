@@ -10,7 +10,9 @@
  *
  *   completed  at least one transaction was saved. Rows that couldn't be read
  *              are counted in `skippedRowCount` and listed in `rowErrors`
- *              (so the UI can show "34 of 36 imported").
+ *              (so the UI can show "34 imported, 2 skipped"). How many were saved
+ *              isn't stored on the import: the app counts the transactions whose
+ *              sourceStatementId is this import (Sprint 5 #2).
  *   failed     nothing was saved. `error` holds a message written for users;
  *              the Import page shows it as-is.
  *
@@ -35,7 +37,8 @@ const { parseStatementCsv, StatementParseError } = require("./csvParser");
 const { parseStatementPdf } = require("./pdfParser");
 const { toTransactionDocs } = require("./transactions");
 const { removeDuplicates } = require("./duplicates");
-const { detectAccountType, ACCOUNT_ID_FOR_TYPE } = require("./accountType");
+const { detectAccountType } = require("./accountType");
+const { resolveAccount } = require("./accounts");
 
 const UNSUPPORTED_TYPE = "This file type isn't supported. Please upload a CSV or PDF statement.";
 const NOTHING_READABLE = "We couldn't read any transactions from this file.";
@@ -70,7 +73,7 @@ async function runImport(
   state
 ) {
   const fail = async (message) => {
-    await store.update({ status: "failed", error: message, transactionCount: 0 });
+    await store.update({ status: "failed", error: message });
     return { status: "failed", transactionCount: 0, skippedRowCount: 0, error: message };
   };
 
@@ -83,12 +86,18 @@ async function runImport(
     let parsed = fileType === "pdf" ? await parseStatementPdf(fileBuffer) : parseStatementCsv(fileBuffer);
 
     // Checking or credit card (SCRUM-135): what the user picked, or else what the file looks like.
-    // The import record keeps both, so the Import page can show what was detected.
+    // The import record keeps the account and what was detected; the type itself belongs to
+    // the account, so it isn't saved again (data-duplication-audit.md, D4).
     const detected = detectAccountType(parsed);
-    const accountType = pickedType ?? detected.type;
-    const accountId = pickedAccountId ?? (accountType ? ACCOUNT_ID_FOR_TYPE[accountType] : null);
-    await store.update({ accountType, accountId, detectedAccountType: detected.type });
-    logger.info("Account type", { uid, importId, picked: pickedType, detected: detected.type, reasons: detected.reasons });
+    // Which account it goes to (SCRUM-166): the one picked if it is really the user's, else
+    // the user's only account of that type, else none (never a guess between several).
+    const resolved = await resolveAccount({
+      uid, pickedAccountId, pickedType, detectedType: detected.type, store,
+    });
+    if (!resolved.ok) return await fail(resolved.error);
+    const { accountId, accountType } = resolved;
+    await store.update({ accountId, detectedAccountType: detected.type });
+    logger.info("Account type", { uid, importId, accountId, picked: pickedType, detected: detected.type, reasons: detected.reasons });
     // Many card exports list purchases as positive numbers. On a credit account with one
     // Amount column where most rows are positive, read it again with the signs flipped.
     if (fileType === "csv" && accountType === "credit" && purchasesLookPositive(parsed)) {
@@ -143,8 +152,12 @@ async function runImport(
       skippedRowCount: parsed.errorCount,
       duplicateRowCount,
     };
+    // transactionCount is only returned (for the log), never saved: the transactions
+    // themselves are the count (data-duplication-audit.md, D1)
     await store.update({
-      ...result,
+      status: "completed",
+      skippedRowCount: result.skippedRowCount,
+      duplicateRowCount,
       rowErrors: parsed.errors, // [{row, reason}], capped at 100 by the parser
       error: null,
     });
@@ -182,7 +195,7 @@ function purchasesLookPositive(parsed) {
   const cols = parsed.meta?.columns ?? {};
   if (!cols.amount || cols.debit || cols.credit || cols.type) return false;
   const list = parsed.transactions;
-  return list.length > 0 && list.filter((t) => t.amount > 0).length > list.length / 2;
+  return list.length > 0 && list.filter((t) => t.amountCents > 0).length > list.length / 2;
 }
 
 async function processImport(opts) {
@@ -211,7 +224,7 @@ async function processImport(opts) {
     logger.error("Cleanup after timed-out import failed", { uid, importId, message: cleanupErr.message });
   }
   try {
-    await store.update({ status: "failed", error: TIMED_OUT, transactionCount: 0 });
+    await store.update({ status: "failed", error: TIMED_OUT });
   } catch (statusErr) {
     logger.error("Could not mark timed-out import as failed", { uid, importId, message: statusErr.message });
   }

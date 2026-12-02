@@ -21,15 +21,17 @@ service cloud.firestore {
 
     // The shape of a manual transaction (SCRUM-86): owned by this user, marked source
     // 'manual', with a real date, a merchant of 1-100 characters, and a non-zero
-    // amount (negative = spending, positive = income). The list of allowed fields is
-    // checked where it's used (the transactions block at the bottom).
+    // amountCents (whole cents; negative = spending, positive = income). SCRUM-152: the
+    // old dollar `amount` is no longer accepted as the amount.
+    // The list of allowed fields is checked where it's used (the transactions block at the bottom).
     function isManualTxnShape(uid, d) {
-      return d.keys().hasAll(['userId','date','merchant','amount','category','source'])
+      return d.keys().hasAll(['userId','date','merchant','category','source'])
+        && 'amountCents' in d
+        && d.amountCents is int && d.amountCents != 0
         && d.userId == uid
         && d.source == 'manual'
         && d.date is timestamp
         && d.merchant is string && d.merchant.size() > 0 && d.merchant.size() <= 100
-        && d.amount is number && d.amount != 0
         && d.category is string
         && d.categorySource == 'user';
     }
@@ -45,7 +47,8 @@ service cloud.firestore {
     }
 
     // Soft delete and restore (data-framework.md). Instead of removing a document,
-    // the app sets three fields; the server removes it for good after purgeAfter.
+    // the app sets three fields; after purgeAfter the server moves it to the admin-only
+    // archive (Sprint 5 #12).
     // In the same write only these three (and updatedAt) may change.
     function onlyDeleteFieldsChange() {
       return request.resource.data.diff(resource.data).affectedKeys()
@@ -107,12 +110,14 @@ service cloud.firestore {
         // Setting a limit. A soft-deleted budget must be restored first, so saving
         // a limit can't quietly undo a delete.
         // source (SCRUM-137) says who chose the limit: "auto" (Auto budget) or "user"
+        // The limit is whole cents, limitCents (SCRUM-148): 25000 is $250. SCRUM-152: it is
+        // required, and the old dollar `limit` (and categoryId, SCRUM-146) can't be saved any more.
+        // The web app replaces the whole document when it saves a limit, so old fields drop out.
         allow create, update: if isOwner(uid)
           && (resource == null || isActive())
-          && request.resource.data.keys().hasOnly(['categoryId','limit','source','updatedAt'])
-          && request.resource.data.categoryId == categoryId
-          && request.resource.data.limit is number
-          && request.resource.data.limit >= 0
+          && request.resource.data.keys().hasOnly(['limitCents','source','updatedAt'])
+          && 'limitCents' in request.resource.data
+          && request.resource.data.limitCents is int && request.resource.data.limitCents >= 0
           && (!('source' in request.resource.data) || request.resource.data.source in ['auto', 'user']);
         // Removing a budget is a soft delete (or a restore), never a real delete
         allow update: if isOwner(uid) && (isSoftDelete() || isRestore());
@@ -127,7 +132,9 @@ service cloud.firestore {
         allow read: if isOwner(uid);
         allow create: if isOwner(uid)
           && request.resource.data.keys().hasOnly(['month','auto','savings','createdAt'])
-          && request.resource.data.month == month
+          // month is the document id, so it is no longer saved (SCRUM-146). If it's
+          // sent anyway it must match the id.
+          && (!('month' in request.resource.data) || request.resource.data.month == month)
           && month.matches('^[0-9]{4}-[0-9]{2}$')
           && request.resource.data.auto is bool
           && request.resource.data.savings is number
@@ -160,11 +167,13 @@ service cloud.firestore {
       // where("userId", "==", <own uid>) or Firestore rejects the whole query.
       allow read: if isTxnOwner();
 
+      // isUserCorrected is no longer saved (SCRUM-146: categorySource == 'user' says the same
+      // thing), but it stays in the allowed list so older clients and documents still work.
       // Adding a manual transaction. Imported ones are written by Cloud Functions
       // (Admin SDK bypasses rules). userId must be the caller's own uid, and new
       // docs start out not deleted (deletedAt == null).
       allow create: if request.auth != null
-        && request.resource.data.keys().hasOnly(['userId','date','merchant','amount','category','categorySource',
+        && request.resource.data.keys().hasOnly(['userId','date','merchant','amountCents','category','categorySource',
                                                   'categoryConfidence','isUserCorrected','accountId',
                                                   'sourceStatementId','source','createdAt','updatedAt',
                                                   'deletedAt','deletedBy','purgeAfter'])
@@ -184,8 +193,11 @@ service cloud.firestore {
       allow update: if isTxnOwner()
         && resource.data.get('source', '') == 'manual'
         && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['date','merchant','amount','category','accountId','updatedAt'])
-        && isManualTxnShape(request.auth.uid, request.resource.data);
+             .hasOnly(['date','merchant','amount','amountCents','category','accountId','updatedAt'])
+        && isManualTxnShape(request.auth.uid, request.resource.data)
+        // The old dollar amount can be removed (an edit drops it) but never set to a new value
+        && (!('amount' in request.resource.data)
+            || request.resource.data.amount == resource.data.get('amount', null));
       // Soft delete or restore, manual transactions only. Imported ones are
       // deleted together with their statement, by the server.
       allow update: if isTxnOwner()
@@ -193,7 +205,40 @@ service cloud.firestore {
         && (isSoftDelete() || isRestore());
 
       // Never deleted from the app. Deleting is a soft delete (above); the server
-      // removes the doc for good after purgeAfter.
+      // moves the doc to the archive after purgeAfter (Sprint 5 #12).
+      allow delete: if false;
+    }
+
+    // Accounts (SCRUM-167, budgetly_contracts schemas/data-model.md): the user's own bank accounts
+    // and credit cards, one top-level document each with the owner in userId. Transactions and
+    // statements keep only the account's id. Like transactions, a query must include
+    // where("userId", "==", <own uid>).
+    // New: the owner's own userId, a type of checking or credit, an institution of 1-60
+    // characters, last4 empty or exactly 4 digits (never the full number), a nickname of
+    // up to 40 characters, and deletedAt null.
+    // Changing: only institution, last4 and nickname. userId and type never change.
+    // Removing is a soft delete (and restore), never a real delete, the same as budgets.
+    function isValidAccount(d) {
+      return d.type in ['checking', 'credit']
+        && d.institution is string && d.institution.size() > 0 && d.institution.size() <= 60
+        && (!('last4' in d) || d.last4 == null || (d.last4 is string && d.last4.matches('^[0-9]{4}$')))
+        && (!('nickname' in d) || d.nickname == null || (d.nickname is string && d.nickname.size() <= 40));
+    }
+    match /accounts/{accountId} {
+      allow read: if request.auth != null && resource.data.userId == request.auth.uid;
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['userId','type','institution','last4','nickname',
+                                                  'createdAt','updatedAt','deletedAt','deletedBy','purgeAfter'])
+        && request.resource.data.keys().hasAll(['userId','type','institution','deletedAt'])
+        && request.resource.data.userId == request.auth.uid
+        && isValidAccount(request.resource.data)
+        && request.resource.data.deletedAt == null;
+      allow update: if request.auth != null && resource.data.userId == request.auth.uid
+        && ((isActive()
+             && request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly(['institution','last4','nickname','updatedAt'])
+             && isValidAccount(request.resource.data))
+            || isSoftDelete() || isRestore());
       allow delete: if false;
     }
 
@@ -204,6 +249,31 @@ service cloud.firestore {
     match /auditLog/{entryId} {
       allow read: if request.auth != null && resource.data.userId == request.auth.uid;
       allow write: if false;
+    }
+
+    // Archive (Sprint 5 #11, budgetly_assets docs/data-framework.md): after 30 days, the
+    // daily job moves soft-deleted data out of the app into these top-level collections.
+    // Only the server and admin scripts (Admin SDK, which skips these rules) use them.
+    // No user may read or write them, not even the owner of the data: archived documents
+    // keep their userId, but the app never sees the archive. Written out explicitly
+    // (instead of relying on the default deny) so the intent is clear and tested.
+    //   archive_transactions/{transactionId}     a transaction, same ID
+    //   archive_imports/{uid}_{importId}          an import record
+    //   archive_budgets/{uid}_{categoryId}        a budget
+    // Each keeps all its fields plus userId, originalPath, archivedAt
+    // (and archivedFilePath for imports).
+    match /archive_transactions/{docId} {
+      allow read, write: if false;
+    }
+    match /archive_imports/{docId} {
+      allow read, write: if false;
+    }
+    match /archive_budgets/{docId} {
+      allow read, write: if false;
+    }
+    // archive_accounts/{uid}_{accountId}: an account (SCRUM-167), same rules
+    match /archive_accounts/{docId} {
+      allow read, write: if false;
     }
     // Anything not matched above is denied by default.
   }

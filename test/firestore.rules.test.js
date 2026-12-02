@@ -6,14 +6,17 @@
  * read/write to succeed or fail.
  *
  * Run from budgetly_backend_nodejs/ (not functions/):
- *   1. firebase emulators:start --only firestore   (in one terminal)
- *   2. npm test                                   (in another; runs mocha)
+ *   1. firebase emulators:start --only firestore,storage   (in one terminal)
+ *   2. npm test                                           (in another; runs mocha)
+ * or in one go:
+ *   firebase emulators:exec --only firestore,storage --project demo-budgetly "npm test"
+ * (storage.rules.test.js needs the Storage emulator too, Sprint 5 #11.)
  *
  * Users: "alice" owns the test transaction, "bob" is a different logged-in user,
  * and unauthenticatedContext() is someone not logged in.
  */
 const { initializeTestEnvironment, assertFails, assertSucceeds } = require('@firebase/rules-unit-testing');
-const { doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, collection, query, where, Timestamp, serverTimestamp } = require('firebase/firestore');
+const { doc, getDoc, getDocs, getCountFromServer, setDoc, updateDoc, deleteDoc, deleteField, collection, query, where, Timestamp, serverTimestamp } = require('firebase/firestore');
 const fs = require('fs');
 
 // The test environment: an emulator connection that loads our real rules file
@@ -81,32 +84,43 @@ describe('Firestore security rules: budgets', () => {
   const budget = (db, user = 'alice', cat = 'dining') => doc(db, `users/${user}/budgets/${cat}`);
 
   it('owner can create a budget', () =>
-    assertSucceeds(setDoc(budget(alice()), { categoryId: 'dining', limit: 250 })));
+    assertSucceeds(setDoc(budget(alice()), { limitCents: 25000 })));
 
   it('owner can read and change their budget, but not hard delete it', async () => {
-    await assertSucceeds(setDoc(budget(alice()), { categoryId: 'dining', limit: 250 }));
+    await assertSucceeds(setDoc(budget(alice()), { limitCents: 25000 }));
     await assertSucceeds(getDoc(budget(alice())));
-    await assertSucceeds(setDoc(budget(alice()), { categoryId: 'dining', limit: 300 }));
+    await assertSucceeds(setDoc(budget(alice()), { limitCents: 30000 }));
     await assertFails(deleteDoc(budget(alice()))); // soft delete only (see below)
   });
 
   it('other user cannot read or write it', async () => {
-    await assertSucceeds(setDoc(budget(alice()), { categoryId: 'dining', limit: 250 }));
+    await assertSucceeds(setDoc(budget(alice()), { limitCents: 25000 }));
     await assertFails(getDoc(budget(bob())));
-    await assertFails(setDoc(budget(bob(), 'alice'), { categoryId: 'dining', limit: 1 }));
+    await assertFails(setDoc(budget(bob(), 'alice'), { limitCents: 100 }));
   });
 
   it('unauthenticated user cannot write one', () =>
-    assertFails(setDoc(budget(env.unauthenticatedContext().firestore()), { categoryId: 'dining', limit: 1 })));
+    assertFails(setDoc(budget(env.unauthenticatedContext().firestore()), { limitCents: 100 })));
 
-  it('limit must be a non-negative number', async () => {
-    await assertFails(setDoc(budget(alice()), { categoryId: 'dining', limit: -5 }));
-    await assertFails(setDoc(budget(alice()), { categoryId: 'dining', limit: '250' }));
+  // Strict (SCRUM-152): the limit is whole cents, 0 or more
+  it('limitCents is required, a whole number, not negative, and not text', async () => {
+    await assertFails(setDoc(budget(alice()), { source: 'user' }));
+    await assertFails(setDoc(budget(alice()), {}));
+    await assertFails(setDoc(budget(alice()), { limitCents: 250.5 }));
+    await assertFails(setDoc(budget(alice()), { limitCents: -100 }));
+    await assertFails(setDoc(budget(alice()), { limitCents: '25000' }));
   });
 
-  it('categoryId must match the document id and no extra fields are allowed', async () => {
-    await assertFails(setDoc(budget(alice()), { categoryId: 'groceries', limit: 250 }));
-    await assertFails(setDoc(budget(alice()), { categoryId: 'dining', limit: 250, note: 'x' }));
+  it('a limit of 0 is allowed, and source can be set', async () => {
+    await assertSucceeds(setDoc(budget(alice()), { limitCents: 0 }));
+    await assertSucceeds(setDoc(budget(alice()), { limitCents: 25050, source: 'user' }));
+  });
+
+  it('the old dollar limit and categoryId (the doc id) can no longer be saved', async () => {
+    await assertFails(setDoc(budget(alice()), { limit: 250 }));
+    await assertFails(setDoc(budget(alice()), { limitCents: 25000, limit: 250 }));
+    await assertFails(setDoc(budget(alice()), { limitCents: 25000, categoryId: 'dining' }));
+    await assertFails(setDoc(budget(alice()), { limitCents: 25000, note: 'x' }));
   });
 });
 
@@ -169,7 +183,7 @@ describe('Firestore security rules: manual transactions', () => {
     userId: 'alice',
     date: Timestamp.fromDate(new Date('2026-10-15T12:00:00Z')),
     merchant: 'Farmers market',
-    amount: -23.5,
+    amountCents: -2350,
     category: 'groceries',
     categorySource: 'user',
     categoryConfidence: 1,
@@ -187,6 +201,11 @@ describe('Firestore security rules: manual transactions', () => {
   it('owner can add a manual transaction', () =>
     assertSucceeds(setDoc(txn(alice()), manual())));
 
+  it('isUserCorrected is no longer needed (SCRUM-146): a manual transaction without it is fine', async () => {
+    const { isUserCorrected, ...without } = manual();
+    await assertSucceeds(setDoc(txn(alice()), without));
+  });
+
   it('cannot add one for someone else, or marked as imported', async () => {
     await assertFails(setDoc(txn(alice()), manual({ userId: 'bob' })));
     await assertFails(setDoc(txn(bob()), manual()));
@@ -194,17 +213,69 @@ describe('Firestore security rules: manual transactions', () => {
   });
 
   it('rejects a bad amount, merchant, date or extra field', async () => {
-    await assertFails(setDoc(txn(alice()), manual({ amount: 0 })));
-    await assertFails(setDoc(txn(alice()), manual({ amount: '10' })));
+    await assertFails(setDoc(txn(alice()), manual({ amountCents: 0 })));
+    await assertFails(setDoc(txn(alice()), manual({ amountCents: '10' })));
     await assertFails(setDoc(txn(alice()), manual({ merchant: '' })));
     await assertFails(setDoc(txn(alice()), manual({ merchant: 'x'.repeat(101) })));
     await assertFails(setDoc(txn(alice()), manual({ date: '2026-10-15' })));
     await assertFails(setDoc(txn(alice()), manual({ note: 'extra' })));
   });
 
+  describe('amount in cents (SCRUM-150)', () => {
+    // A manual transaction as the web app now writes it: amountCents, no dollar amount
+    const cents = (extra = {}) => {
+      return { ...manual(), amountCents: -2350, ...extra };
+    };
+
+    it('accepts whole cents, spending or income', async () => {
+      await assertSucceeds(setDoc(txn(alice(), 'c1'), cents()));
+      await assertSucceeds(setDoc(txn(alice(), 'c2'), cents({ amountCents: 185000 })));
+    });
+
+    it('rejects zero, fractions and text', async () => {
+      await assertFails(setDoc(txn(alice()), cents({ amountCents: 0 })));
+      await assertFails(setDoc(txn(alice()), cents({ amountCents: -23.5 })));
+      await assertFails(setDoc(txn(alice()), cents({ amountCents: '2350' })));
+    });
+
+    it('rejects a transaction with no amount at all', async () => {
+      const { amountCents, ...none } = cents();
+      await assertFails(setDoc(txn(alice()), none));
+    });
+
+    // Strict (SCRUM-152): a new transaction can't carry the old dollar amount
+    it('no longer accepts the old dollar amount, alone or with cents', async () => {
+      const { amountCents, ...old } = manual({ amount: -23.5 });
+      await assertFails(setDoc(txn(alice(), 'old'), old));
+      await assertFails(setDoc(txn(alice(), 'both'), manual({ amount: -23.5 })));
+    });
+
+    // A converted transaction (SCRUM-151) still has its old `amount` until it is edited
+    const seedLegacy = () =>
+      env.withSecurityRulesDisabled((ctx) => setDoc(txn(ctx.firestore()), manual({ amount: -23.5 })));
+
+    it('owner can edit to cents and drop the old dollar field', async () => {
+      await seedLegacy();
+      await assertSucceeds(updateDoc(txn(alice()), { amountCents: -3000, amount: deleteField(), merchant: 'Aldi' }));
+    });
+
+    it('an edit can keep the old dollar amount as it is, but not change it', async () => {
+      await seedLegacy();
+      await assertSucceeds(updateDoc(txn(alice()), { merchant: 'Aldi' }));
+      await assertFails(updateDoc(txn(alice()), { amount: -99 }));
+      await assertFails(updateDoc(txn(alice()), { amountCents: -3000, amount: -30 }));
+    });
+
+    it('editing to a bad cents value is rejected', async () => {
+      await seed();
+      await assertFails(updateDoc(txn(alice()), { amountCents: -30.5 }));
+      await assertFails(updateDoc(txn(bob()), { amountCents: -3000 }));
+    });
+  });
+
   it('owner can edit a manual transaction', async () => {
     await seed();
-    await assertSucceeds(updateDoc(txn(alice()), { merchant: 'Aldi', amount: -30, category: 'groceries' }));
+    await assertSucceeds(updateDoc(txn(alice()), { merchant: 'Aldi', amountCents: -3000, category: 'groceries' }));
   });
 
   it('other user cannot edit or delete it', async () => {
@@ -249,7 +320,7 @@ describe('Firestore security rules: soft delete', () => {
     userId: 'alice',
     date: Timestamp.fromDate(new Date('2026-10-15T12:00:00Z')),
     merchant: 'Farmers market',
-    amount: -23.5,
+    amountCents: -2350,
     category: 'groceries',
     categorySource: 'user',
     source: 'manual',
@@ -310,38 +381,38 @@ describe('Firestore security rules: soft delete', () => {
 
   describe('budgets', () => {
     it('hard delete is denied', async () => {
-      await seed('users/alice/budgets/dining', { categoryId: 'dining', limit: 250 });
+      await seed('users/alice/budgets/dining', { limitCents: 25000 });
       await assertFails(deleteDoc(budget(alice())));
     });
 
     it('owner can soft delete', async () => {
-      await seed('users/alice/budgets/dining', { categoryId: 'dining', limit: 250 });
+      await seed('users/alice/budgets/dining', { limitCents: 25000 });
       await assertSucceeds(updateDoc(budget(alice()), softDelete()));
     });
 
     it('deletedBy set to someone else is denied', async () => {
-      await seed('users/alice/budgets/dining', { categoryId: 'dining', limit: 250 });
+      await seed('users/alice/budgets/dining', { limitCents: 25000 });
       await assertFails(updateDoc(budget(alice()), softDelete('bob')));
     });
 
     it("cannot soft delete another user's budget", async () => {
-      await seed('users/alice/budgets/dining', { categoryId: 'dining', limit: 250 });
+      await seed('users/alice/budgets/dining', { limitCents: 25000 });
       await assertFails(updateDoc(doc(bob(), 'users/alice/budgets/dining'), softDelete('bob')));
     });
 
     it('changing other fields in the same write is denied', async () => {
-      await seed('users/alice/budgets/dining', { categoryId: 'dining', limit: 250 });
-      await assertFails(updateDoc(budget(alice()), { ...softDelete(), limit: 0 }));
+      await seed('users/alice/budgets/dining', { limitCents: 25000 });
+      await assertFails(updateDoc(budget(alice()), { ...softDelete(), limitCents: 0 }));
     });
 
     it('owner can restore a deleted one', async () => {
-      await seed('users/alice/budgets/dining', { categoryId: 'dining', limit: 250, ...deletedFields() });
+      await seed('users/alice/budgets/dining', { limitCents: 25000, ...deletedFields() });
       await assertSucceeds(updateDoc(budget(alice()), restore));
     });
 
     it('saving a limit cannot undo a delete; restore first', async () => {
-      await seed('users/alice/budgets/dining', { categoryId: 'dining', limit: 250, ...deletedFields() });
-      await assertFails(setDoc(budget(alice()), { categoryId: 'dining', limit: 300 }));
+      await seed('users/alice/budgets/dining', { limitCents: 25000, ...deletedFields() });
+      await assertFails(setDoc(budget(alice()), { limitCents: 30000 }));
     });
   });
 });
@@ -359,7 +430,7 @@ describe('Firestore security rules: ownership and impersonation (SCRUM-114)', ()
     userId: 'alice',
     date: Timestamp.fromDate(new Date('2026-10-15T12:00:00Z')),
     merchant: 'Farmers market',
-    amount: -23.5,
+    amountCents: -2350,
     category: 'groceries',
     categorySource: 'user',
     categoryConfidence: 1,
@@ -427,6 +498,18 @@ describe('Firestore security rules: ownership and impersonation (SCRUM-114)', ()
 
     it('an unauthenticated query is rejected', () =>
       assertFails(getDocs(query(collection(unauth(), 'transactions'), where('userId', '==', 'alice')))));
+
+    // The Import page counts an import's transactions instead of reading a stored copy (Sprint 5 #2)
+    it("counting one import's transactions works for the owner", () =>
+      assertSucceeds(getCountFromServer(query(collection(alice(), 'transactions'),
+        where('userId', '==', 'alice'), where('sourceStatementId', '==', 'imp1')))));
+
+    it("counting someone else's import's transactions is rejected", () =>
+      assertFails(getCountFromServer(query(collection(bob(), 'transactions'),
+        where('userId', '==', 'alice'), where('sourceStatementId', '==', 'imp1')))));
+
+    it('a count with no userId filter is rejected', () =>
+      assertFails(getCountFromServer(query(collection(alice(), 'transactions'), where('sourceStatementId', '==', 'imp1')))));
   });
 
   describe('creating (impersonation)', () => {
@@ -565,6 +648,52 @@ describe('Firestore security rules: audit log', () => {
   });
 });
 
+// Archive (Sprint 5 #11): top-level archive_* collections are for the server and admin
+// scripts only. Nobody can read or write them from the app, not even the owner.
+describe('Firestore security rules: archive (Sprint 5 #11)', () => {
+  const archived = {
+    archive_transactions: { id: 'alice_imp1_00002', data: { userId: 'alice', merchant: 'Starbucks', amountCents: -645, originalPath: 'transactions/alice_imp1_00002' } },
+    archive_imports: { id: 'alice_imp1', data: { userId: 'alice', storagePath: 'users/alice/imports/1_a.csv', originalPath: 'users/alice/imports/imp1', archivedFilePath: 'archive/users/alice/imports/1_a.csv' } },
+    archive_budgets: { id: 'alice_dining', data: { userId: 'alice', limit: 200, originalPath: 'users/alice/budgets/dining' } },
+  };
+  const seed = () =>
+    env.withSecurityRulesDisabled(async (ctx) => {
+      for (const [col, { id, data }] of Object.entries(archived)) {
+        await setDoc(doc(ctx.firestore(), `${col}/${id}`), { ...data, archivedAt: Timestamp.now() });
+      }
+    });
+
+  for (const [col, { id, data }] of Object.entries(archived)) {
+    describe(col, () => {
+      it("the owner can't read their own archived document, or list them by userId", async () => {
+        await seed();
+        await assertFails(getDoc(doc(alice(), `${col}/${id}`)));
+        await assertFails(getDocs(query(collection(alice(), col), where('userId', '==', 'alice'))));
+      });
+
+      it("other users and signed-out users can't read it", async () => {
+        await seed();
+        await assertFails(getDoc(doc(bob(), `${col}/${id}`)));
+        await assertFails(getDoc(doc(env.unauthenticatedContext().firestore(), `${col}/${id}`)));
+      });
+
+      it("nobody can create, change or delete archived documents from the app, not even the owner", async () => {
+        await seed();
+        await assertFails(setDoc(doc(alice(), `${col}/new`), { ...data, archivedAt: Timestamp.now() }));
+        await assertFails(updateDoc(doc(alice(), `${col}/${id}`), { userId: 'alice' }));
+        await assertFails(deleteDoc(doc(alice(), `${col}/${id}`)));
+      });
+    });
+  }
+
+  it('the server (Admin SDK) can still write and read the archive', () =>
+    env.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'archive_transactions/x'), { userId: 'alice', archivedAt: Timestamp.now() });
+      const snap = await getDoc(doc(ctx.firestore(), 'archive_transactions/x'));
+      if (!snap.exists()) throw new Error('expected the server to see its archived doc');
+    }));
+});
+
 // The budget sets itself each month (SCRUM-137): budgets say who chose the limit, and
 // users/{uid}/budgetMonths/{YYYY-MM} records the month once.
 describe('Firestore security rules: monthly budget (SCRUM-137)', () => {
@@ -573,9 +702,9 @@ describe('Firestore security rules: monthly budget (SCRUM-137)', () => {
   const record = (extra = {}) => ({ month: '2026-11', auto: true, savings: 200, createdAt: serverTimestamp(), ...extra });
 
   it('a budget can say source "auto" or "user", nothing else', async () => {
-    await assertSucceeds(setDoc(budget(alice()), { categoryId: 'dining', limit: 250, source: 'auto' }));
-    await assertSucceeds(setDoc(budget(alice()), { categoryId: 'dining', limit: 300, source: 'user' }));
-    await assertFails(setDoc(budget(alice()), { categoryId: 'dining', limit: 300, source: 'robot' }));
+    await assertSucceeds(setDoc(budget(alice()), { limitCents: 25000, source: 'auto' }));
+    await assertSucceeds(setDoc(budget(alice()), { limitCents: 30000, source: 'user' }));
+    await assertFails(setDoc(budget(alice()), { limitCents: 30000, source: 'robot' }));
   });
 
   it('owner can record the month once, and read it', async () => {
@@ -596,6 +725,12 @@ describe('Firestore security rules: monthly budget (SCRUM-137)', () => {
     await assertFails(deleteDoc(marker(alice())));
   });
 
+  it('the month is the document id: the record can leave month out, but not contradict it (SCRUM-146)', async () => {
+    const { month, ...noMonth } = record();
+    await assertSucceeds(setDoc(marker(alice()), noMonth));
+    await assertFails(setDoc(marker(alice(), 'alice', '2026-12'), record({ month: '2026-11' })));
+  });
+
   it('the record must match its month and have the right shape', async () => {
     await assertFails(setDoc(marker(alice()), record({ month: '2026-12' })));
     await assertFails(setDoc(marker(alice(), 'alice', 'november'), record({ month: 'november' })));
@@ -608,5 +743,158 @@ describe('Firestore security rules: monthly budget (SCRUM-137)', () => {
     await assertFails(getDoc(marker(bob(), 'alice')));
     await assertFails(setDoc(marker(bob(), 'alice', '2026-12'), record({ month: '2026-12' })));
     await assertFails(getDoc(marker(env.unauthenticatedContext().firestore(), 'alice')));
+  });
+});
+
+// SCRUM-167: the user's own bank accounts and credit cards (top-level accounts collection)
+describe('Firestore security rules: accounts (SCRUM-167)', () => {
+  const acct = (db, id = 'a1') => doc(db, `accounts/${id}`);
+  const DAY = 24 * 60 * 60 * 1000;
+  // A valid new account, as the web app writes it
+  const account = (extra = {}) => ({
+    userId: 'alice',
+    type: 'checking',
+    institution: 'Chase',
+    last4: '4521',
+    nickname: 'Joint checking',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+    deletedAt: null,
+    deletedBy: null,
+    purgeAfter: null,
+    ...extra,
+  });
+  const seed = (extra = {}) =>
+    env.withSecurityRulesDisabled((ctx) => setDoc(acct(ctx.firestore()), account({ createdAt: Timestamp.now(), updatedAt: Timestamp.now(), ...extra })));
+  const softDelete = (by = 'alice') => ({
+    deletedAt: serverTimestamp(),
+    deletedBy: by,
+    purgeAfter: Timestamp.fromMillis(Date.now() + 30 * DAY),
+    updatedAt: serverTimestamp(),
+  });
+
+  describe('creating', () => {
+    it('owner can add an account, with or without last4 and a nickname', async () => {
+      await assertSucceeds(setDoc(acct(alice(), 'a1'), account()));
+      await assertSucceeds(setDoc(acct(alice(), 'a2'), account({ type: 'credit', last4: null, nickname: null })));
+      const { last4, nickname, ...bare } = account();
+      await assertSucceeds(setDoc(acct(alice(), 'a3'), bare));
+    });
+
+    it("cannot add one for someone else, or while signed out", async () => {
+      await assertFails(setDoc(acct(alice()), account({ userId: 'bob' })));
+      await assertFails(setDoc(acct(bob()), account()));
+      await assertFails(setDoc(acct(env.unauthenticatedContext().firestore()), account()));
+    });
+
+    it('type must be checking or credit', async () => {
+      await assertFails(setDoc(acct(alice()), account({ type: 'savings' })));
+      const { type, ...noType } = account();
+      await assertFails(setDoc(acct(alice()), noType));
+    });
+
+    it('institution is 1-60 characters', async () => {
+      await assertFails(setDoc(acct(alice()), account({ institution: '' })));
+      await assertFails(setDoc(acct(alice()), account({ institution: 'x'.repeat(61) })));
+      await assertSucceeds(setDoc(acct(alice()), account({ institution: 'x'.repeat(60) })));
+    });
+
+    it('last4 is exactly 4 digits: never a full account number', async () => {
+      await assertFails(setDoc(acct(alice()), account({ last4: '123' })));
+      await assertFails(setDoc(acct(alice()), account({ last4: '12345' })));
+      await assertFails(setDoc(acct(alice()), account({ last4: '12a4' })));
+      await assertFails(setDoc(acct(alice()), account({ last4: 4521 })));
+      await assertFails(setDoc(acct(alice()), account({ last4: '123456789012' })));
+    });
+
+    it('nickname is at most 40 characters', async () => {
+      await assertSucceeds(setDoc(acct(alice(), 'n1'), account({ nickname: 'x'.repeat(40) })));
+      await assertFails(setDoc(acct(alice(), 'n2'), account({ nickname: 'x'.repeat(41) })));
+    });
+
+    it('must start not deleted, with no extra fields', async () => {
+      await assertFails(setDoc(acct(alice()), account({ deletedAt: serverTimestamp() })));
+      const { deletedAt, ...noDeletedAt } = account();
+      await assertFails(setDoc(acct(alice()), noDeletedAt));
+      await assertFails(setDoc(acct(alice()), account({ balance: 100 })));
+    });
+  });
+
+  describe('reading', () => {
+    it('owner can read it, and list their own with a userId filter', async () => {
+      await seed();
+      await assertSucceeds(getDoc(acct(alice())));
+      await assertSucceeds(getDocs(query(collection(alice(), 'accounts'), where('userId', '==', 'alice'))));
+    });
+
+    it("others can't read it, and a list without the userId filter is refused", async () => {
+      await seed();
+      await assertFails(getDoc(acct(bob())));
+      await assertFails(getDoc(acct(env.unauthenticatedContext().firestore())));
+      await assertFails(getDocs(collection(alice(), 'accounts')));
+      await assertFails(getDocs(query(collection(bob(), 'accounts'), where('userId', '==', 'alice'))));
+    });
+  });
+
+  describe('changing', () => {
+    it('owner can change institution, last4 and nickname', async () => {
+      await seed();
+      await assertSucceeds(updateDoc(acct(alice()), { institution: 'Chase Bank', last4: '9999', nickname: null, updatedAt: serverTimestamp() }));
+    });
+
+    it('userId and type never change', async () => {
+      await seed();
+      await assertFails(updateDoc(acct(alice()), { userId: 'bob' }));
+      await assertFails(updateDoc(acct(bob()), { userId: 'bob' }));
+      await assertFails(updateDoc(acct(alice()), { type: 'credit' }));
+    });
+
+    it('a changed value must still be valid', async () => {
+      await seed();
+      await assertFails(updateDoc(acct(alice()), { last4: '12' }));
+      await assertFails(updateDoc(acct(alice()), { institution: '' }));
+      await assertFails(updateDoc(acct(alice()), { nickname: 'x'.repeat(41) }));
+    });
+
+    it("someone else can't change it", async () => {
+      await seed();
+      await assertFails(updateDoc(acct(bob()), { institution: 'Hacked' }));
+    });
+
+    it("a deleted account can't be edited, only restored", async () => {
+      await seed({ deletedAt: Timestamp.now(), deletedBy: 'alice', purgeAfter: Timestamp.fromMillis(Date.now() + 29 * DAY) });
+      await assertFails(updateDoc(acct(alice()), { institution: 'New name' }));
+      await assertSucceeds(updateDoc(acct(alice()), { deletedAt: null, deletedBy: null, purgeAfter: null, updatedAt: serverTimestamp() }));
+    });
+  });
+
+  describe('removing', () => {
+    it('hard delete is denied', async () => {
+      await seed();
+      await assertFails(deleteDoc(acct(alice())));
+    });
+
+    it('owner can soft delete, and only with all three fields set properly', async () => {
+      await seed();
+      await assertSucceeds(updateDoc(acct(alice()), softDelete()));
+    });
+
+    it('deletedBy as someone else, a past purgeAfter, or other fields in the same write are denied', async () => {
+      await seed();
+      await assertFails(updateDoc(acct(alice()), softDelete('bob')));
+      await assertFails(updateDoc(acct(alice()), { ...softDelete(), purgeAfter: Timestamp.fromMillis(Date.now() - DAY) }));
+      await assertFails(updateDoc(acct(alice()), { ...softDelete(), institution: 'Changed' }));
+    });
+
+    it("can't soft delete someone else's account", async () => {
+      await seed();
+      await assertFails(updateDoc(acct(bob()), softDelete('bob')));
+    });
+  });
+
+  it('the archive for accounts is closed to everyone, the owner too', async () => {
+    await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore(), 'archive_accounts/alice_a1'), { userId: 'alice', type: 'checking' }));
+    await assertFails(getDoc(doc(alice(), 'archive_accounts/alice_a1')));
+    await assertFails(setDoc(doc(alice(), 'archive_accounts/alice_a2'), { userId: 'alice' }));
   });
 });

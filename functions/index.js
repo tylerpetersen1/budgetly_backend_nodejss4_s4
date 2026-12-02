@@ -29,10 +29,13 @@
  * When a user sets or edits a transaction's category, remember it for that merchant
  * (users/{uid}/merchantCache, lib/merchantCache.js) so the next import reuses it.
  *
- * purgeDeleted (SCRUM-127)
- * Runs every day. Permanently removes manual transactions and budgets the user deleted
- * more than 30 days ago (their purgeAfter date has passed). Until then they sit in
- * "Recently deleted" and can be restored (lib/purgeJob.js).
+ * purgeDeleted (SCRUM-127, Sprint 5 #15 and #12)
+ * Runs every day. First backs up the whole database (a Firestore export to
+ * backups/YYYY-MM-DD/ in the default bucket, keeping 7 days; lib/backupJob.js), then
+ * moves what users deleted more than 30 days ago (their purgeAfter date has passed)
+ * into the admin-only archive: archive_* collections and archive/ in Storage
+ * (lib/purgeJob.js). Until then it sits in "Recently deleted" and can be restored.
+ * If the backup can't be started, the archiving waits until tomorrow.
  *
  * categorizeTransactions (Claude, paid) is switched off: it lives in
  * aiFunctions.js, which this file doesn't load, so deploys stay free. See that
@@ -66,7 +69,8 @@ const { createDeleteImportHandler, createSoftDeleteImportHandler, createRestoreI
 const { createAuditWriter } = require("./lib/auditLog");
 const { createImportCategorizer } = require("./lib/importCategorization");
 const { createMerchantCache, cacheUpdateFor } = require("./lib/merchantCache");
-const { runPurge } = require("./lib/purgeJob");
+const { runArchive } = require("./lib/purgeJob");
+const { runBackup, backupThenCleanup } = require("./lib/backupJob");
 
 // --- Setup -----------------------------------------------------------------
 // Runs once when the function starts, not on every upload
@@ -134,12 +138,11 @@ exports.onStatementUploaded = onObjectFinalized({ timeoutSeconds: 120 }, async (
     return;
   }
   if (!existing.exists) {
+    // The file name and type are read from storagePath, and the account type from the
+    // account, so they aren't saved again here (data-duplication-audit.md, D4/D5)
     await importRef.set({
-      fileName,                          // shown in the UI
-      storagePath: filePath,             // where the parser downloads it from
-      fileType: ext,                     // "csv" or "pdf": decides which parser runs
+      storagePath: filePath,             // where the parser downloads it from; also gives the file name and type
       accountId,                         // which account the statement is for (may be null)
-      accountType,                       // "credit", "checking" or null
       sizeBytes: Number(event.data.size),
       status: "uploaded",                // lifecycle: uploaded → processing → completed | failed
       uploadedAt: FieldValue.serverTimestamp(),
@@ -157,7 +160,6 @@ exports.onStatementUploaded = onObjectFinalized({ timeoutSeconds: 120 }, async (
     await store.update({
       status: "failed",
       error: "We couldn't read the uploaded file. Please try uploading it again.",
-      transactionCount: 0,
     });
     return;
   }
@@ -229,18 +231,55 @@ exports.onTransactionCategoryChanged = onDocumentWritten("transactions/{txnId}",
 });
 
 /**
- * Permanently removes soft-deleted transactions and budgets whose 30 days are up
- * (SCRUM-127), and deleted statements with their files (SCRUM-122, with an
- * "import.purged" audit entry). The app can only soft delete (the rules block real
- * deletes), so this is the only place data is really removed. Runs daily at 3 AM Central.
+ * Storage operations the archive job needs, on the default bucket (Sprint 5 #12).
+ * A file that's already gone is fine for remove().
+ */
+function storageFiles(bucket) {
+  return {
+    exists: async (path) => (await bucket.file(path).exists())[0],
+    copy: async (from, to) => {
+      await bucket.file(from).copy(bucket.file(to));
+    },
+    remove: async (path) => {
+      await bucket.file(path).delete({ ignoreNotFound: true });
+    },
+  };
+}
+
+/**
+ * Runs daily at 3 AM Central (the project's only scheduled job, so backups add no new
+ * Cloud Scheduler job):
+ *   1. Backup (Sprint 5 #15): starts a Firestore export of the whole default database
+ *      to gs://<default bucket>/backups/YYYY-MM-DD/ and deletes backups older than 7
+ *      days. If the export can't be started, step 2 is skipped today.
+ *   2. Archive (Sprint 5 #12): moves soft-deleted transactions, budgets, accounts and
+ *      statements (with their files) whose 30 days are up into the admin-only archive,
+ *      with an "import.archived" audit entry per statement. The app can only soft
+ *      delete (the rules block real deletes), and nothing is destroyed any more.
  */
 exports.purgeDeleted = onSchedule(
   { schedule: "every day 03:00", timeZone: "America/Chicago", timeoutSeconds: 540 },
   async () => {
-    const result = await runPurge({
-      db,
-      deleteFile: (path) => getStorage().bucket().file(path).delete({ ignoreNotFound: true }),
-      writeAudit: createAuditWriter({ db }),
+    const result = await backupThenCleanup({
+      // Loaded only here, so the other functions don't pay for it on a cold start
+      backup: () => {
+        const { v1 } = require("@google-cloud/firestore");
+        return runBackup({
+          adminClient: new v1.FirestoreAdminClient(),
+          bucket: getStorage().bucket(),
+          // Set by Cloud Functions; FIREBASE_CONFIG is the fallback
+          projectId: process.env.GCLOUD_PROJECT || JSON.parse(process.env.FIREBASE_CONFIG || "{}").projectId,
+          logger,
+        });
+      },
+      cleanup: () =>
+        runArchive({
+          db,
+          files: storageFiles(getStorage().bucket()),
+          writeAudit: createAuditWriter({ db }),
+          logger,
+        }),
+      emulator: process.env.FUNCTIONS_EMULATOR === "true",
       logger,
     });
     logger.info("purgeDeleted done", result);

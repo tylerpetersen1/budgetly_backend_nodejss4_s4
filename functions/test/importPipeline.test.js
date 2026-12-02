@@ -22,8 +22,8 @@ const silentLogger = { info() {}, warn() {}, error() {} };
 // ---------------------------------------------------------------------------
 describe("toTransactionDocs", () => {
   const parsed = [
-    { date: "2026-09-01", merchant: "ACME CORP PAYROLL", amount: 1850, rowNumber: 2 },
-    { date: "2026-09-02", merchant: "Starbucks", amount: -6.45, rowNumber: 3 },
+    { date: "2026-09-01", merchant: "ACME CORP PAYROLL", amountCents: 185000, rowNumber: 2 },
+    { date: "2026-09-02", merchant: "Starbucks", amountCents: -645, rowNumber: 3 },
   ];
   const docs = toTransactionDocs(parsed, { uid: "alice", importId: "imp123", accountId: "acct-checking" });
 
@@ -33,12 +33,13 @@ describe("toTransactionDocs", () => {
       userId: "alice",
       date: new Date("2026-09-02T12:00:00Z"),
       merchant: "Starbucks",
+      amountCents: -645,
+      // TEMPORARY dollars copy for the web app until it reads cents (Sprint 5 #5/#7)
       amount: -6.45,
       // Starbucks is on the free merchant keyword list (merchantRules.js)
       category: "dining",
       categoryConfidence: 0.9,
       categorySource: "rule",
-      isUserCorrected: false,
       accountId: "acct-checking",
       sourceStatementId: "imp123",
       source: "import",
@@ -114,7 +115,7 @@ describe("firestoreStore", () => {
   const stamp = () => "SERVER_TS";
   const makeDocs = (n, importId = "imp1") =>
     toTransactionDocs(
-      Array.from({ length: n }, (_, i) => ({ date: "2026-09-01", merchant: `M${i}`, amount: -1, rowNumber: i + 2 })),
+      Array.from({ length: n }, (_, i) => ({ date: "2026-09-01", merchant: `M${i}`, amountCents: -100, rowNumber: i + 2 })),
       { uid: "alice", importId }
     );
 
@@ -165,7 +166,7 @@ describe("firestoreStore", () => {
     const bob = createStore({ db, uid: "bob", importId: "imp1", serverTimestamp: stamp }); // same importId on purpose
     await alice.writeTransactions(makeDocs(4, "imp1"));
     await bob.writeTransactions(
-      toTransactionDocs([{ date: "2026-09-01", merchant: "BOBS", amount: -1, rowNumber: 2 }], { uid: "bob", importId: "imp1" })
+      toTransactionDocs([{ date: "2026-09-01", merchant: "BOBS", amountCents: -100, rowNumber: 2 }], { uid: "bob", importId: "imp1" })
     );
     assert.equal(db.data.size, 5);
     assert.equal(await alice.deleteTransactionBatch(), 4);
@@ -214,9 +215,9 @@ describe("processImport: happy path", () => {
     assert.equal(result.status, "completed");
     assert.equal(result.transactionCount, 36);
     assert.equal(store.written.length, 36);
+    // No transactionCount on the import record: the transactions are the count (Sprint 5 #2)
     assert.deepEqual(last(store), {
       status: "completed",
-      transactionCount: 36,
       skippedRowCount: 0,
       duplicateRowCount: 0,
       rowErrors: [],
@@ -272,7 +273,7 @@ describe("processImport: failures (SCRUM-28)", () => {
     const result = await run(store, { fileBuffer: Buffer.from("") });
     assert.equal(result.status, "failed");
     assert.equal(result.error, "This file is empty.");
-    assert.deepEqual(last(store), { status: "failed", error: "This file is empty.", transactionCount: 0 });
+    assert.deepEqual(last(store), { status: "failed", error: "This file is empty." });
     assert.equal(store.deleted, 0);
   });
 
@@ -334,7 +335,7 @@ describe("processImport: timeouts (SCRUM-28)", () => {
     const result = await run(store, { fileBuffer: fixture("checking_sept_2026.csv"), timeoutMs: 50 });
     assert.equal(result.status, "failed");
     assert.equal(result.error, TIMED_OUT);
-    assert.deepEqual(last(store), { status: "failed", error: TIMED_OUT, transactionCount: 0 });
+    assert.deepEqual(last(store), { status: "failed", error: TIMED_OUT });
     assert.ok(store.deleted >= 1);
   });
 
@@ -352,5 +353,46 @@ describe("processImport: timeouts (SCRUM-28)", () => {
     const store = fakeStore();
     const result = await run(store, { fileBuffer: fixture("checking_sept_2026.csv"), timeoutMs: 5000 });
     assert.equal(result.status, "completed");
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe("processImport: which account (SCRUM-166)", () => {
+  const withAccounts = (accounts) => {
+    const store = fakeStore();
+    store.findAccount = async (id) => accounts.find((a) => a.id === id) ?? null;
+    store.activeAccounts = async () => accounts.filter((a) => a.userId === "alice" && a.deletedAt == null);
+    return store;
+  };
+  const mine = (id, type) => ({ id, userId: "alice", type, deletedAt: null });
+  const file = () => fixture("checking_sept_2026.csv");
+
+  test("a picked account of the user's is saved on the import and every transaction", async () => {
+    const store = withAccounts([mine("a1", "checking")]);
+    const result = await run(store, { fileBuffer: file(), accountId: "a1" });
+    assert.equal(result.status, "completed");
+    assert.equal(store.updates.find((u) => "accountId" in u).accountId, "a1");
+    assert.ok(store.written.every((d) => d.accountId === "a1"));
+  });
+
+  test("someone else's account fails the import and saves nothing", async () => {
+    const store = withAccounts([{ id: "b1", userId: "bob", type: "checking", deletedAt: null }]);
+    const result = await run(store, { fileBuffer: file(), accountId: "b1" });
+    assert.equal(result.status, "failed");
+    assert.equal(store.written.length, 0);
+    assert.match(last(store).error, /isn't available any more/);
+  });
+
+  test("no account picked: the user's only checking account is used", async () => {
+    const store = withAccounts([mine("a1", "checking"), mine("k1", "credit")]);
+    await run(store, { fileBuffer: file(), accountId: null, accountType: "checking" });
+    assert.ok(store.written.length > 0 && store.written.every((d) => d.accountId === "a1"));
+  });
+
+  test("two checking accounts and none picked: saved without an account, not guessed", async () => {
+    const store = withAccounts([mine("a1", "checking"), mine("a2", "checking")]);
+    const result = await run(store, { fileBuffer: file(), accountId: null, accountType: "checking" });
+    assert.equal(result.status, "completed");
+    assert.ok(store.written.every((d) => d.accountId === null));
   });
 });
